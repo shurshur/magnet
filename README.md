@@ -320,8 +320,11 @@ rest; the exit code is `1` if at least one link was rejected.
 
 On error or timeout, the job is returned to the queue; the reason is shown in
 `error`. After a daemon restart, `searching` jobs are queued again and found jobs
-are preserved. If a saved torrent file disappears, the job is automatically
-queued for another lookup.
+are preserved. The initial queue is ordered by the number of attempts
+(least-attempted jobs first, then by creation time), while processing remains
+FIFO, so every job is visited once per pass. New links added while the daemon is
+running are appended to the end of the queue. If a saved torrent file
+disappears, the job is automatically queued for another lookup.
 
 ### v2, hybrid torrents, and piece layers
 

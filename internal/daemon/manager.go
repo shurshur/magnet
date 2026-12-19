@@ -227,6 +227,21 @@ func (m *Manager) Start(parent context.Context) error {
 			}
 		}
 	}
+	// Build the initial queue from the least-attempted jobs first so that a
+	// restart does not spend another full pass on jobs that already had many
+	// attempts. This is a one-time ordering; the queue itself stays FIFO, so
+	// every job is visited once per pass instead of always picking the global
+	// minimum.
+	sort.Slice(m.queue, func(i, j int) bool {
+		a, b := m.jobs[m.queue[i]], m.jobs[m.queue[j]]
+		if a.Attempts != b.Attempts {
+			return a.Attempts < b.Attempts
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		return a.ID < b.ID
+	})
 	if len(changed) > 0 {
 		if err := m.store.Put(changed...); err != nil {
 			m.log.Error("failed to persist resumed job state", "error", err)

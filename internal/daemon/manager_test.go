@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -328,6 +329,97 @@ func TestManagerRequeuesOnShutdown(t *testing.T) {
 	}
 	if len(stored) != 1 || stored[0].State != model.StateQueued {
 		t.Fatalf("persisted state after shutdown: %+v", stored)
+	}
+}
+
+func TestManagerStartupQueueOrdersByAttempts(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "jobs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now()
+	idA := strings.Repeat("a", 40)
+	idB := strings.Repeat("b", 40)
+	idC := strings.Repeat("c", 40)
+	idD := strings.Repeat("d", 40)
+	idE := strings.Repeat("e", 40)
+	seeds := []struct {
+		id       string
+		attempts int
+		created  time.Time
+	}{
+		{idA, 5, now},
+		{idB, 3, now.Add(time.Second)},
+		{idC, 7, now.Add(2 * time.Second)},
+		{idD, 1, now.Add(3 * time.Second)},
+		{idE, 0, now.Add(4 * time.Second)},
+	}
+	jobs := make([]model.Job, 0, len(seeds))
+	for _, seed := range seeds {
+		link := "magnet:?xt=urn:btih:" + seed.id
+		jobs = append(jobs, model.Job{
+			ID:         seed.id,
+			Magnet:     link,
+			Magnets:    []string{link},
+			InfoHash:   seed.id,
+			InfoHashV1: seed.id,
+			Version:    model.VersionV1,
+			State:      model.StateQueued,
+			Attempts:   seed.attempts,
+			CreatedAt:  seed.created,
+			UpdatedAt:  seed.created,
+		})
+	}
+	if err := st.Put(jobs...); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var order []string
+	fetcher := &fakeFetcher{fn: func(_ context.Context, magnet string) (*metafetch.Metadata, error) {
+		mu.Lock()
+		order = append(order, strings.TrimPrefix(magnet, "magnet:?xt=urn:btih:"))
+		mu.Unlock()
+		return nil, errors.New("boom")
+	}}
+
+	mgr, err := New(Config{
+		Store:          st,
+		Fetcher:        fetcher,
+		OutputDir:      filepath.Join(dir, "torrents"),
+		Workers:        1,
+		AttemptTimeout: time.Second,
+		RetryDelay:     time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	want := []string{idE, idD, idB, idA, idC}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		got := append([]string(nil), order...)
+		mu.Unlock()
+		if len(got) >= len(want) {
+			if !reflect.DeepEqual(got[:len(want)], want) {
+				t.Fatalf("startup queue order = %v, want %v", got[:len(want)], want)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("workers processed %d jobs, want %d: %v", len(got), len(want), got)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
